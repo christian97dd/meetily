@@ -3,7 +3,8 @@
 import { invoke } from '@tauri-apps/api/core';
 import { appDataDir } from '@tauri-apps/api/path';
 import { useCallback, useEffect, useState, useRef } from 'react';
-import { Play, Pause, Square, Mic, AlertCircle, X } from 'lucide-react';
+import { Play, Pause, Square, Mic, AlertCircle, X, Sparkles } from 'lucide-react';
+import { toast } from 'sonner';
 import { ProcessRequest, SummaryResponse } from '@/types/summary';
 import { listen } from '@tauri-apps/api/event';
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert"
@@ -458,6 +459,25 @@ export const RecordingControls: React.FC<RecordingControlsProps> = ({
                         </TooltipTrigger>
                         <TooltipContent>
                           <p>Stop recording</p>
+                        </TooltipContent>
+                      </Tooltip>
+
+                      <Tooltip>
+                        <TooltipTrigger asChild>
+                          <button
+                            onClick={() => {
+                              invoke('start_assistant').catch(error =>
+                                toast.error('Could not start the assistant', { description: String(error) })
+                              );
+                            }}
+                            disabled={isStopping}
+                            className="w-10 h-10 flex items-center justify-center bg-background border-2 border-input text-muted-foreground hover:border-muted-foreground/50 hover:bg-muted/50 rounded-full transition-colors"
+                          >
+                            <Sparkles size={16} />
+                          </button>
+                        </TooltipTrigger>
+                        <TooltipContent>
+                          <p>Assistant: Claude follows the meeting and answers questions</p>
                         </TooltipContent>
                       </Tooltip>
                     </>
