@@ -153,6 +153,7 @@ fn router(state: ApiState) -> Router {
         .route("/v1/search", get(search))
         .route("/v1/templates", get(list_templates))
         .route("/v1/recording", get(recording_status))
+        .route("/v1/recording/transcript/follow", get(follow_live_transcript))
         .route("/v1/recording/start", post(start_recording))
         .route("/v1/recording/stop", post(stop_recording))
         .route("/v1/recording/pause", post(pause_recording))
@@ -203,7 +204,7 @@ type ApiResult = Result<Json<Value>, ApiError>;
 // ---------- Transcript formatting ----------
 
 /// Same labels as the app (frontend/src/lib/speaker.ts): custom name, else You / Others / Speaker N.
-fn speaker_label(speaker: Option<&str>, names: &HashMap<String, String>) -> Option<String> {
+pub(crate) fn speaker_label(speaker: Option<&str>, names: &HashMap<String, String>) -> Option<String> {
     let speaker = speaker?;
     if let Some(name) = names.get(speaker) {
         return Some(name.clone());
@@ -523,6 +524,22 @@ async fn list_templates() -> ApiResult {
 
 async fn recording_status() -> ApiResult {
     Ok(Json(crate::audio::recording_commands::get_recording_state().await))
+}
+
+#[derive(Deserialize)]
+struct FollowQuery {
+    /// `next` from the previous call; omitted, it starts at the beginning of the recording
+    after: Option<usize>,
+    /// Seconds to wait for something new (default 25, at most 50)
+    wait: Option<u64>,
+}
+
+/// Long poll: answers once the conversation pauses after new lines, when the recording ends, or after `wait`.
+async fn follow_live_transcript(State(state): State<ApiState>, Query(query): Query<FollowQuery>) -> ApiResult {
+    require_content(&state)?;
+    let wait = Duration::from_secs(query.wait.unwrap_or(25).clamp(1, 50));
+    let batch = crate::live_transcript::wait_for_batch(query.after.unwrap_or(0), wait).await;
+    Ok(Json(json!(batch)))
 }
 
 async fn start_recording(State(state): State<ApiState>) -> ApiResult {

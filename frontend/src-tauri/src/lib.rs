@@ -43,6 +43,7 @@ pub mod config;
 pub mod console_utils;
 pub mod database;
 pub mod export;
+pub mod live_transcript;
 pub mod local_api;
 pub mod meeting_detector;
 pub mod notifications;
