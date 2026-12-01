@@ -97,19 +97,80 @@ pub fn trigger_audio_permission() -> Result<bool> {
     Ok(true)
 }
 
-/// Verify the microphone is actually delivering audio (macOS permission check).
+const MIC_PERMISSION_DENIED: &str = "Microphone permission not granted. Please allow microphone access in \
+     System Settings > Privacy & Security > Microphone, then try again.";
+
+/// How long the test stream may take before the start gives up instead of hanging.
+const TEST_STREAM_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// What macOS says about this app using the microphone.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum MicPermission {
+    Granted,
+    Denied,
+    /// Not asked yet, or the answer couldn't be read.
+    Unknown,
+}
+
+#[derive(Debug, PartialEq)]
+enum MicCheck {
+    Pass,
+    Fail,
+    /// Open a short test stream: it also shows the system permission prompt.
+    TestStream,
+}
+
+fn mic_check_for(permission: MicPermission) -> MicCheck {
+    match permission {
+        MicPermission::Granted => MicCheck::Pass,
+        MicPermission::Denied => MicCheck::Fail,
+        MicPermission::Unknown => MicCheck::TestStream,
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn mic_permission() -> MicPermission {
+    use cidre::av;
+    match av::CaptureDevice::authorization_status_for_media_type(av::MediaType::audio()) {
+        Ok(av::AuthorizationStatus::Authorized) => MicPermission::Granted,
+        Ok(av::AuthorizationStatus::Denied | av::AuthorizationStatus::Restricted) => MicPermission::Denied,
+        Ok(av::AuthorizationStatus::NotDetermined) | Err(_) => MicPermission::Unknown,
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn mic_permission() -> MicPermission {
+    MicPermission::Unknown
+}
+
+/// Fails the record-start path loudly on a denied mic instead of recording dead audio.
 ///
-/// A macOS TCC denial can still let an input stream be *created*, but the audio
-/// callback then never fires. This builds a brief test stream and waits for the
-/// first callback: permission granted → fires in <100ms; denied → times out at
-/// 5s and returns Err. Building + playing the stream also triggers the system
-/// permission dialog if the state is notDetermined.
-///
-/// A denied mic fails the record-start path loudly instead of recording dead
-/// audio. Deliberately minimal: it checks the default
-/// input device and treats the first callback as "granted" (no sample-content
-/// inspection, no per-selected-device check).
+/// Asks macOS for the permission rather than opening a stream: a stream grabs the *default* input,
+/// often a Bluetooth headset in use by the call, and closing it can deadlock inside the Bluetooth
+/// audio driver, hanging the start forever. The bounded test stream is left for when macOS hasn't
+/// asked yet (its prompt comes up then) and for other platforms.
 pub async fn verify_microphone_access() -> anyhow::Result<()> {
+    use log::info;
+
+    match mic_check_for(mic_permission()) {
+        MicCheck::Pass => {
+            info!("[verify_microphone_access] microphone permission granted");
+            Ok(())
+        }
+        MicCheck::Fail => Err(anyhow::anyhow!(MIC_PERMISSION_DENIED)),
+        MicCheck::TestStream => match tokio::time::timeout(TEST_STREAM_TIMEOUT, verify_with_test_stream()).await {
+            Ok(result) => result,
+            Err(_) => Err(anyhow::anyhow!(
+                "The microphone didn't respond in {} s; the audio system may be stuck. Restart meetily and try again.",
+                TEST_STREAM_TIMEOUT.as_secs()
+            )),
+        },
+    }
+}
+
+/// A TCC denial can still let an input stream be *created*, but its callback then never fires:
+/// granted fires in <100ms, denied times out at 5s.
+async fn verify_with_test_stream() -> anyhow::Result<()> {
     use log::{info, warn};
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Arc;
@@ -155,11 +216,24 @@ pub async fn verify_microphone_access() -> anyhow::Result<()> {
         }
 
         drop(stream);
-        Err(anyhow::anyhow!(
-            "Microphone permission not granted. Please allow microphone access in \
-             System Settings > Privacy & Security > Microphone, then try again."
-        ))
+        Err(anyhow::anyhow!(MIC_PERMISSION_DENIED))
     })
     .await
     .map_err(|e| anyhow::anyhow!("Microphone verification task failed: {}", e))?
+}
+
+#[cfg(test)]
+mod mic_check_tests {
+    use super::*;
+
+    #[test]
+    fn a_granted_or_denied_permission_needs_no_test_stream() {
+        assert_eq!(mic_check_for(MicPermission::Granted), MicCheck::Pass);
+        assert_eq!(mic_check_for(MicPermission::Denied), MicCheck::Fail);
+    }
+
+    #[test]
+    fn the_test_stream_is_only_for_an_unknown_permission() {
+        assert_eq!(mic_check_for(MicPermission::Unknown), MicCheck::TestStream);
+    }
 }
