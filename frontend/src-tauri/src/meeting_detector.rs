@@ -1,10 +1,13 @@
 //! Detects meetings: when a meeting app (browser, Zoom, Teams...) keeps the microphone open it either
-//! suggests recording (notification + in-app banner) or, in auto mode, starts a recording and stops it
-//! once the app releases the microphone.
+//! suggests recording (notification + in-app banner) or, in auto mode, starts a recording.
+//!
+//! When the meeting app releases the microphone the recording is paused within seconds and closed if
+//! the microphone doesn't come back within a minute. If it comes back for the same calendar event
+//! (rejoining the call, switching headphones) the recording resumes instead of being split.
 //!
 //! "Meeting app using the mic" is read from CoreAudio's per-process state (macOS 14.2+), so a call
-//! is detected no matter which tab or window it runs in. The detector only stops recordings it
-//! started itself; manual recordings are never touched.
+//! is detected no matter which tab or window it runs in. The detector only handles recordings it
+//! started itself or that the user started from its suggestion; manual recordings are never touched.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -19,15 +22,18 @@ const STORE_FILE: &str = "meeting-detection.json";
 const STORE_KEY: &str = "settings";
 
 const POLL_INTERVAL: Duration = Duration::from_secs(2);
-/// While recording, CoreAudio is only asked in auto mode (to notice the meeting ending), and less often:
-/// each query walks every audio process through CoreAudio's lock, which the capture also needs.
+/// While recording, every audio process is only walked this often: each walk goes through CoreAudio's
+/// lock, which the capture also needs. In between, only the processes already seen holding the mic are
+/// asked, one property each.
 const RECORDING_QUERY_INTERVAL: Duration = Duration::from_secs(10);
 /// A query stuck this long is abandoned; the detector keeps the last known state instead of waiting.
 const QUERY_TIMEOUT: Duration = Duration::from_secs(5);
 /// Mic must stay busy this long before recording, so a quick mic test or a dictation doesn't count.
 const START_AFTER: Duration = Duration::from_secs(6);
-/// Mic must stay free this long before stopping, so rejoining a call or switching devices doesn't cut it.
-const STOP_AFTER: Duration = Duration::from_secs(20);
+/// Mic must stay free this long before pausing, so a blip in CoreAudio's state doesn't count.
+const PAUSE_AFTER: Duration = Duration::from_secs(2);
+/// A recording paused because the mic was released is closed if the mic doesn't come back by then.
+const RESUME_WINDOW: Duration = Duration::from_secs(60);
 /// If the frontend hasn't started recording by then (model not ready, error), give up until the meeting ends.
 const START_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -79,6 +85,11 @@ impl MeetingDetectionSettings {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum DetectorAction {
     StartRecording,
+    /// The meeting app released the mic.
+    PauseRecording,
+    /// The mic came back while paused: resume if it's the same meeting, otherwise close the recording.
+    MeetingBack,
+    /// The mic didn't come back in time.
     StopRecording,
 }
 
@@ -86,8 +97,15 @@ pub enum DetectorAction {
 enum Phase {
     Idle,
     Starting(Instant),
+    /// Recording was suggested to the user, who may still start it from the suggestion.
+    Offered,
+    /// A recording the detector looks after: started by it or from its suggestion.
     AutoRecording,
-    /// A recording the user started (or one we already handed back); never stopped by us.
+    /// Paused by the detector when the mic was released, at that instant.
+    PausedByDetector(Instant),
+    /// The detector asked to stop; waits for the recording to end.
+    Stopping,
+    /// A recording the user started or took over (resumed, paused); never touched by us.
     ManualRecording,
     /// Recording ended while the meeting is still on: don't restart until the mic is released.
     WaitForMeetingEnd,
@@ -107,7 +125,13 @@ impl Default for AutoRecordState {
 }
 
 impl AutoRecordState {
-    pub fn tick(&mut self, meeting_mic_busy: bool, is_recording: bool, now: Instant) -> Option<DetectorAction> {
+    pub fn tick(
+        &mut self,
+        meeting_mic_busy: bool,
+        is_recording: bool,
+        is_paused: bool,
+        now: Instant,
+    ) -> Option<DetectorAction> {
         if meeting_mic_busy {
             self.free_since = None;
             self.busy_since.get_or_insert(now);
@@ -129,6 +153,13 @@ impl AutoRecordState {
                     return Some(DetectorAction::StartRecording);
                 }
             }
+            Phase::Offered => {
+                if is_recording {
+                    self.phase = Phase::AutoRecording;
+                } else if !meeting_mic_busy {
+                    self.phase = Phase::Idle;
+                }
+            }
             Phase::Starting(requested_at) => {
                 if is_recording {
                     self.phase = Phase::AutoRecording;
@@ -139,10 +170,30 @@ impl AutoRecordState {
             Phase::AutoRecording => {
                 if !is_recording {
                     self.phase = after_recording;
-                } else if free_for >= STOP_AFTER {
-                    // Still recording until the stop completes; ManualRecording waits it out without acting.
+                } else if is_paused {
                     self.phase = Phase::ManualRecording;
+                } else if free_for >= PAUSE_AFTER {
+                    self.phase = Phase::PausedByDetector(now);
+                    return Some(DetectorAction::PauseRecording);
+                }
+            }
+            Phase::PausedByDetector(paused_at) => {
+                if !is_recording {
+                    self.phase = after_recording;
+                } else if !is_paused {
+                    self.phase = Phase::ManualRecording;
+                } else if meeting_mic_busy {
+                    // Phase is settled by resumed() or stopping() once the caller knows which meeting it is
+                    return Some(DetectorAction::MeetingBack);
+                } else if now - paused_at >= RESUME_WINDOW {
+                    self.phase = Phase::Stopping;
                     return Some(DetectorAction::StopRecording);
+                }
+            }
+            Phase::Stopping => {
+                // Even with the mic busy (another meeting already on): that one gets its own recording
+                if !is_recording {
+                    self.phase = Phase::Idle;
                 }
             }
             Phase::ManualRecording => {
@@ -161,30 +212,80 @@ impl AutoRecordState {
         None
     }
 
-    /// The start was offered to the user instead of performed: don't offer it again until the meeting
-    /// ends, and treat a recording the user starts as manual (never auto-stopped).
+    /// The start was offered to the user instead of performed: don't offer it again during this meeting,
+    /// and look after a recording the user starts from it.
     pub fn start_handed_to_user(&mut self) {
-        self.phase = Phase::WaitForMeetingEnd;
+        self.phase = Phase::Offered;
+    }
+
+    /// The paused recording was resumed for the same meeting.
+    pub fn resumed(&mut self) {
+        self.phase = Phase::AutoRecording;
+    }
+
+    /// The recording is being stopped by the caller.
+    pub fn stopping(&mut self) {
+        self.phase = Phase::Stopping;
+    }
+
+    pub fn watching_meeting_end(&self) -> bool {
+        matches!(self.phase, Phase::AutoRecording | Phase::PausedByDetector(_))
     }
 }
 
-/// Whether to ask CoreAudio which apps hold the mic on this poll.
-fn should_query(mode: DetectionMode, is_recording: bool, since_last_query: Option<Duration>) -> bool {
+#[derive(Debug, PartialEq)]
+enum Query {
+    Skip,
+    AllProcesses,
+    /// Only the processes already seen holding the mic during this recording.
+    WatchedProcesses,
+}
+
+/// What to ask CoreAudio on this poll.
+fn next_query(
+    mode: DetectionMode,
+    is_recording: bool,
+    watching_meeting_end: bool,
+    since_full_scan: Option<Duration>,
+) -> Query {
     match (is_recording, mode) {
-        (_, DetectionMode::Off) => false,
-        (false, _) => true,
-        (true, DetectionMode::Auto) => since_last_query.map_or(true, |elapsed| elapsed >= RECORDING_QUERY_INTERVAL),
-        (true, DetectionMode::Suggest) => false,
+        (_, DetectionMode::Off) => Query::Skip,
+        (false, _) => Query::AllProcesses,
+        (true, _) if !watching_meeting_end => Query::Skip,
+        (true, _) => {
+            if since_full_scan.map_or(true, |elapsed| elapsed >= RECORDING_QUERY_INTERVAL) {
+                Query::AllProcesses
+            } else {
+                Query::WatchedProcesses
+            }
+        }
     }
+}
+
+/// Without calendar information about now (no access, no event) the mic coming back is taken as the
+/// same meeting: within the resume window, rejoining or switching headphones is the likely reason.
+fn same_meeting(
+    recording_event: Option<&crate::calendar::EventKey>,
+    event_now: Option<&crate::calendar::EventKey>,
+) -> bool {
+    event_now.is_none() || event_now == recording_event
 }
 
 pub fn is_meeting_app(bundle_id: &str) -> bool {
     MEETING_APP_BUNDLE_PREFIXES.iter().any(|prefix| bundle_id.starts_with(prefix))
 }
 
-/// Bundle ids of meeting apps currently capturing the microphone, excluding this app.
+/// A meeting app's audio process capturing the microphone.
+#[derive(Debug, Clone, PartialEq)]
+struct MicHolder {
+    /// CoreAudio object of the process, valid while it runs.
+    object_id: u32,
+    bundle_id: String,
+}
+
+/// Meeting apps currently capturing the microphone, excluding this app.
 #[cfg(target_os = "macos")]
-fn meeting_apps_using_mic() -> Vec<String> {
+fn meeting_apps_using_mic() -> Vec<MicHolder> {
     use cidre::core_audio as ca;
 
     let own_pid = std::process::id() as i32;
@@ -200,14 +301,60 @@ fn meeting_apps_using_mic() -> Vec<String> {
         .into_iter()
         .filter(|p| p.is_running_input().unwrap_or(false))
         .filter(|p| p.pid().map_or(false, |pid| pid != own_pid))
-        .filter_map(|p| p.bundle_id().ok().map(|id| id.to_string()))
-        .filter(|id| is_meeting_app(id))
+        .filter_map(|p| {
+            let bundle_id = p.bundle_id().ok()?.to_string();
+            is_meeting_app(&bundle_id).then(|| MicHolder { object_id: p.0 .0, bundle_id })
+        })
+        .collect()
+}
+
+/// The given processes that still capture the microphone; a process that exited reads as not capturing.
+#[cfg(target_os = "macos")]
+fn still_using_mic(holders: Vec<MicHolder>) -> Vec<MicHolder> {
+    use cidre::core_audio as ca;
+
+    holders
+        .into_iter()
+        .filter(|h| ca::Process(ca::Obj(h.object_id)).is_running_input().unwrap_or(false))
         .collect()
 }
 
 #[cfg(not(target_os = "macos"))]
-fn meeting_apps_using_mic() -> Vec<String> {
+fn meeting_apps_using_mic() -> Vec<MicHolder> {
     Vec::new()
+}
+
+#[cfg(not(target_os = "macos"))]
+fn still_using_mic(_holders: Vec<MicHolder>) -> Vec<MicHolder> {
+    Vec::new()
+}
+
+/// Runs a CoreAudio query off the async runtime. None while the previous query hasn't answered (they
+/// never pile up) or when this one takes too long; the caller then keeps the last known state.
+async fn query_coreaudio<F>(in_flight: &Arc<AtomicBool>, query: F) -> Option<Vec<MicHolder>>
+where
+    F: FnOnce() -> Vec<MicHolder> + Send + 'static,
+{
+    if in_flight.swap(true, Ordering::AcqRel) {
+        return None;
+    }
+    let flag = in_flight.clone();
+    let task = tokio::task::spawn_blocking(move || {
+        let found = query();
+        flag.store(false, Ordering::Release);
+        found
+    });
+    match tokio::time::timeout(QUERY_TIMEOUT, task).await {
+        Ok(Ok(found)) => Some(found),
+        Ok(Err(_)) => {
+            in_flight.store(false, Ordering::Release);
+            None
+        }
+        Err(_) => {
+            log::warn!("Meeting detector: CoreAudio didn't answer in {:?}, keeping the last known state", QUERY_TIMEOUT);
+            None
+        }
+    }
 }
 
 pub fn load_settings<R: Runtime>(app: &AppHandle<R>) -> MeetingDetectionSettings {
@@ -232,15 +379,20 @@ fn suggest_recording<R: Runtime>(app: &AppHandle<R>, apps: &[String]) {
     }
 }
 
-/// Polls CoreAudio and drives recording start/stop through the same paths the tray menu uses.
+/// Polls CoreAudio and drives recording start/pause/resume/stop through the same paths the tray menu
+/// and the local API use.
 pub fn spawn<R: Runtime>(app: AppHandle<R>) {
     tauri::async_runtime::spawn(async move {
         let mut state = AutoRecordState::default();
         let mut suggestion_shown = false;
         let mut interval = tokio::time::interval(POLL_INTERVAL);
-        let mut apps: Vec<String> = Vec::new();
-        let mut last_query: Option<Instant> = None;
+        let mut holders: Vec<MicHolder> = Vec::new();
+        // Processes seen holding the mic during the recording being watched; asked between full scans
+        let mut watched: Vec<MicHolder> = Vec::new();
+        let mut last_full_scan: Option<Instant> = None;
         let query_in_flight = Arc::new(AtomicBool::new(false));
+        // Calendar event the watched recording belongs to, looked up once when watching starts
+        let mut recording_event: Option<Option<crate::calendar::EventKey>> = None;
 
         loop {
             interval.tick().await;
@@ -248,55 +400,105 @@ pub fn spawn<R: Runtime>(app: AppHandle<R>) {
             let mode = load_settings(&app).effective_mode();
             if mode == DetectionMode::Off {
                 state = AutoRecordState::default();
-                apps.clear();
+                holders.clear();
+                watched.clear();
+                recording_event = None;
                 continue;
             }
 
             let is_recording = crate::audio::recording_commands::is_recording().await;
-            let due = should_query(mode, is_recording, last_query.map(|t| t.elapsed()));
-            // Never pile up queries: if CoreAudio hasn't answered the previous one, keep the last known state
-            if due && !query_in_flight.swap(true, Ordering::AcqRel) {
-                last_query = Some(Instant::now());
-                let in_flight = query_in_flight.clone();
-                let query = tokio::task::spawn_blocking(move || {
-                    let apps = meeting_apps_using_mic();
-                    in_flight.store(false, Ordering::Release);
-                    apps
-                });
-                match tokio::time::timeout(QUERY_TIMEOUT, query).await {
-                    Ok(Ok(found)) => apps = found,
-                    Ok(Err(_)) => query_in_flight.store(false, Ordering::Release),
-                    Err(_) => log::warn!("Meeting detector: CoreAudio didn't answer in {:?}, keeping the last known state", QUERY_TIMEOUT),
+            let is_paused = is_recording && crate::audio::recording_commands::is_recording_paused().await;
+
+            match next_query(mode, is_recording, state.watching_meeting_end(), last_full_scan.map(|t| t.elapsed())) {
+                Query::Skip => {}
+                Query::AllProcesses => {
+                    last_full_scan = Some(Instant::now());
+                    if let Some(found) = query_coreaudio(&query_in_flight, meeting_apps_using_mic).await {
+                        holders = found;
+                    }
+                }
+                Query::WatchedProcesses => {
+                    let candidates = watched.clone();
+                    if let Some(found) = query_coreaudio(&query_in_flight, move || still_using_mic(candidates)).await {
+                        holders = found;
+                    }
                 }
             }
 
-            if suggestion_shown && (apps.is_empty() || is_recording) {
+            if suggestion_shown && (holders.is_empty() || is_recording) {
                 suggestion_shown = false;
                 let _ = app.emit("meeting-suggestion-cleared", ());
             }
 
-            match state.tick(!apps.is_empty(), is_recording, Instant::now()) {
+            match state.tick(!holders.is_empty(), is_recording, is_paused, Instant::now()) {
                 Some(DetectorAction::StartRecording) if mode == DetectionMode::Suggest => {
                     state.start_handed_to_user();
-                    suggest_recording(&app, &apps);
+                    suggest_recording(&app, &bundle_ids(&holders));
                     suggestion_shown = true;
                 }
                 Some(DetectorAction::StartRecording) => {
                     if crate::tray::check_can_record(&app).await {
-                        log::info!("Meeting detector: meeting detected ({:?}), starting recording", apps);
+                        log::info!("Meeting detector: meeting detected ({:?}), starting recording", bundle_ids(&holders));
                         crate::tray::start_recording_via_frontend(&app);
                     } else {
                         log::warn!("Meeting detector: meeting detected but recording is not available yet");
                     }
                 }
+                Some(DetectorAction::PauseRecording) => {
+                    log::info!("Meeting detector: microphone released, pausing the recording for up to {:?}", RESUME_WINDOW);
+                    if let Err(e) = crate::audio::recording_commands::pause_recording(app.clone()).await {
+                        log::warn!("Meeting detector: failed to pause ({}), stopping instead", e);
+                        state.stopping();
+                        crate::tray::stop_recording_and_save(&app, "Meeting detector").await;
+                    }
+                }
+                Some(DetectorAction::MeetingBack) => {
+                    let event_now = crate::calendar::event_happening_now(&app).await;
+                    let recorded_event = recording_event.clone().flatten();
+                    if same_meeting(recorded_event.as_ref(), event_now.as_ref()) {
+                        match crate::audio::recording_commands::resume_recording(app.clone()).await {
+                            Ok(()) => {
+                                log::info!("Meeting detector: microphone back for the same meeting, recording resumed");
+                                state.resumed();
+                            }
+                            Err(e) => {
+                                log::warn!("Meeting detector: failed to resume ({}), stopping instead", e);
+                                state.stopping();
+                                crate::tray::stop_recording_and_save(&app, "Meeting detector").await;
+                            }
+                        }
+                    } else {
+                        log::info!("Meeting detector: microphone back for another calendar event, closing this recording");
+                        state.stopping();
+                        crate::tray::stop_recording_and_save(&app, "Meeting detector").await;
+                    }
+                }
                 Some(DetectorAction::StopRecording) => {
-                    log::info!("Meeting detector: microphone released, stopping recording");
+                    log::info!("Meeting detector: microphone not back within {:?}, stopping the recording", RESUME_WINDOW);
                     crate::tray::stop_recording_and_save(&app, "Meeting detector").await;
                 }
                 None => {}
             }
+
+            if state.watching_meeting_end() {
+                for holder in &holders {
+                    if !watched.iter().any(|w| w.object_id == holder.object_id) {
+                        watched.push(holder.clone());
+                    }
+                }
+                if recording_event.is_none() {
+                    recording_event = Some(crate::calendar::event_happening_now(&app).await);
+                }
+            } else {
+                watched.clear();
+                recording_event = None;
+            }
         }
     });
+}
+
+fn bundle_ids(holders: &[MicHolder]) -> Vec<String> {
+    holders.iter().map(|h| h.bundle_id.clone()).collect()
 }
 
 #[tauri::command]
@@ -330,7 +532,21 @@ mod tests {
         }
 
         fn at(&mut self, secs: u64, mic_busy: bool, recording: bool) -> Option<DetectorAction> {
-            self.state.tick(mic_busy, recording, self.start + Duration::from_secs(secs))
+            self.state.tick(mic_busy, recording, false, self.start + Duration::from_secs(secs))
+        }
+
+        /// A tick while the recording is paused.
+        fn paused_at(&mut self, secs: u64, mic_busy: bool) -> Option<DetectorAction> {
+            self.state.tick(mic_busy, true, true, self.start + Duration::from_secs(secs))
+        }
+
+        /// An auto recording running since second 8 of a meeting that started at 0.
+        fn recording() -> Self {
+            let mut c = Self::new();
+            c.at(0, true, false);
+            c.at(6, true, false);
+            c.at(8, true, true);
+            c
         }
     }
 
@@ -362,28 +578,99 @@ mod tests {
     }
 
     #[test]
-    fn stops_an_auto_recording_after_the_mic_stays_free() {
-        let mut c = Clock::new();
-        c.at(0, true, false);
-        c.at(6, true, false);
-        c.at(8, true, true);
+    fn pauses_an_auto_recording_seconds_after_the_mic_is_released() {
+        let mut c = Clock::recording();
         assert_eq!(c.at(100, false, true), None);
-        assert_eq!(c.at(110, false, true), None);
-        assert_eq!(c.at(120, false, true), Some(DetectorAction::StopRecording));
-        assert_eq!(c.at(122, false, true), None);
+        assert_eq!(c.at(101, false, true), None);
+        assert_eq!(c.at(102, false, true), Some(DetectorAction::PauseRecording));
+        assert!(c.state.watching_meeting_end());
     }
 
     #[test]
-    fn briefly_releasing_the_mic_does_not_stop() {
-        let mut c = Clock::new();
-        c.at(0, true, false);
-        c.at(6, true, false);
-        c.at(8, true, true);
+    fn a_release_shorter_than_the_pause_delay_does_nothing() {
+        let mut c = Clock::recording();
         c.at(100, false, true);
-        c.at(110, true, true);
-        assert_eq!(c.at(125, false, true), None);
-        assert_eq!(c.at(144, false, true), None);
-        assert_eq!(c.at(145, false, true), Some(DetectorAction::StopRecording));
+        assert_eq!(c.at(101, true, true), None);
+        assert_eq!(c.at(102, false, true), None);
+        assert_eq!(c.at(103, false, true), None);
+        assert_eq!(c.at(104, false, true), Some(DetectorAction::PauseRecording));
+    }
+
+    #[test]
+    fn stops_a_paused_recording_when_the_mic_does_not_come_back() {
+        let mut c = Clock::recording();
+        c.at(100, false, true);
+        assert_eq!(c.at(102, false, true), Some(DetectorAction::PauseRecording));
+        assert_eq!(c.paused_at(120, false), None);
+        assert_eq!(c.paused_at(161, false), None);
+        assert_eq!(c.paused_at(162, false), Some(DetectorAction::StopRecording));
+        assert_eq!(c.paused_at(164, false), None);
+        assert!(!c.state.watching_meeting_end());
+    }
+
+    #[test]
+    fn the_mic_coming_back_while_paused_asks_which_meeting_it_is() {
+        let mut c = Clock::recording();
+        c.at(100, false, true);
+        c.at(102, false, true);
+        assert_eq!(c.paused_at(110, true), Some(DetectorAction::MeetingBack));
+    }
+
+    #[test]
+    fn a_resumed_recording_is_paused_again_when_the_mic_is_released_again() {
+        let mut c = Clock::recording();
+        c.at(100, false, true);
+        c.at(102, false, true);
+        c.paused_at(110, true);
+        c.state.resumed();
+        assert_eq!(c.at(112, true, true), None);
+        assert_eq!(c.at(300, true, true), None);
+        c.at(400, false, true);
+        assert_eq!(c.at(402, false, true), Some(DetectorAction::PauseRecording));
+        // A new window starts with the new pause
+        assert_eq!(c.paused_at(461, false), None);
+        assert_eq!(c.paused_at(462, false), Some(DetectorAction::StopRecording));
+    }
+
+    #[test]
+    fn another_meeting_coming_back_gets_its_own_recording() {
+        let mut c = Clock::recording();
+        c.at(100, false, true);
+        c.at(102, false, true);
+        assert_eq!(c.paused_at(110, true), Some(DetectorAction::MeetingBack));
+        c.state.stopping();
+        assert_eq!(c.paused_at(112, true), None);
+        assert_eq!(c.at(114, true, false), None);
+        assert_eq!(c.at(116, true, false), Some(DetectorAction::StartRecording));
+    }
+
+    #[test]
+    fn resuming_a_paused_recording_by_hand_hands_it_to_the_user() {
+        let mut c = Clock::recording();
+        c.at(100, false, true);
+        c.at(102, false, true);
+        assert_eq!(c.at(110, false, true), None);
+        assert!(!c.state.watching_meeting_end());
+        assert_eq!(c.at(300, false, true), None);
+    }
+
+    #[test]
+    fn pausing_an_auto_recording_by_hand_hands_it_to_the_user() {
+        let mut c = Clock::recording();
+        assert_eq!(c.paused_at(50, true), None);
+        assert!(!c.state.watching_meeting_end());
+        assert_eq!(c.paused_at(100, false), None);
+        assert_eq!(c.paused_at(300, false), None);
+    }
+
+    #[test]
+    fn stopping_a_paused_recording_by_hand_is_respected() {
+        let mut c = Clock::recording();
+        c.at(100, false, true);
+        c.at(102, false, true);
+        assert_eq!(c.at(110, false, false), None);
+        c.at(200, true, false);
+        assert_eq!(c.at(206, true, false), Some(DetectorAction::StartRecording));
     }
 
     #[test]
@@ -418,16 +705,48 @@ mod tests {
     }
 
     #[test]
-    fn a_suggested_start_is_not_repeated_nor_auto_stopped() {
+    fn a_suggested_start_is_not_repeated() {
         let mut c = Clock::new();
         c.at(0, true, false);
         assert_eq!(c.at(6, true, false), Some(DetectorAction::StartRecording));
         c.state.start_handed_to_user();
         assert_eq!(c.at(20, true, false), None);
-        // The user presses Record: that recording is theirs
+        assert_eq!(c.at(200, true, false), None);
+    }
+
+    #[test]
+    fn a_recording_started_from_the_suggestion_is_paused_when_the_meeting_ends() {
+        let mut c = Clock::new();
+        c.at(0, true, false);
+        c.at(6, true, false);
+        c.state.start_handed_to_user();
         assert_eq!(c.at(30, true, true), None);
+        assert!(c.state.watching_meeting_end());
         assert_eq!(c.at(100, false, true), None);
-        assert_eq!(c.at(200, false, true), None);
+        assert_eq!(c.at(102, false, true), Some(DetectorAction::PauseRecording));
+    }
+
+    #[test]
+    fn an_ignored_suggestion_is_offered_again_for_the_next_meeting() {
+        let mut c = Clock::new();
+        c.at(0, true, false);
+        c.at(6, true, false);
+        c.state.start_handed_to_user();
+        c.at(50, false, false);
+        c.at(60, true, false);
+        assert_eq!(c.at(66, true, false), Some(DetectorAction::StartRecording));
+    }
+
+    #[test]
+    fn a_manual_recording_is_not_watched() {
+        let mut c = Clock::new();
+        c.at(0, false, true);
+        assert!(!c.state.watching_meeting_end());
+    }
+
+    #[test]
+    fn the_mic_back_without_calendar_information_counts_as_the_same_meeting() {
+        assert!(same_meeting(None, None));
     }
 
     #[test]
@@ -440,14 +759,16 @@ mod tests {
     }
 
     #[test]
-    fn coreaudio_is_left_alone_while_recording_unless_auto_mode_needs_the_meeting_end() {
-        assert!(should_query(DetectionMode::Suggest, false, None));
-        assert!(should_query(DetectionMode::Auto, false, Some(Duration::from_secs(1))));
-        assert!(!should_query(DetectionMode::Suggest, true, None));
-        assert!(!should_query(DetectionMode::Off, false, None));
-        assert!(should_query(DetectionMode::Auto, true, None));
-        assert!(!should_query(DetectionMode::Auto, true, Some(Duration::from_secs(9))));
-        assert!(should_query(DetectionMode::Auto, true, Some(Duration::from_secs(10))));
+    fn while_recording_coreaudio_is_walked_rarely_and_only_for_watched_recordings() {
+        let secs = |s| Some(Duration::from_secs(s));
+        assert_eq!(next_query(DetectionMode::Suggest, false, false, secs(1)), Query::AllProcesses);
+        assert_eq!(next_query(DetectionMode::Auto, false, false, secs(1)), Query::AllProcesses);
+        assert_eq!(next_query(DetectionMode::Off, false, false, None), Query::Skip);
+        assert_eq!(next_query(DetectionMode::Auto, true, false, None), Query::Skip);
+        assert_eq!(next_query(DetectionMode::Suggest, true, true, None), Query::AllProcesses);
+        assert_eq!(next_query(DetectionMode::Suggest, true, true, secs(2)), Query::WatchedProcesses);
+        assert_eq!(next_query(DetectionMode::Auto, true, true, secs(9)), Query::WatchedProcesses);
+        assert_eq!(next_query(DetectionMode::Auto, true, true, secs(10)), Query::AllProcesses);
     }
 
     #[test]
