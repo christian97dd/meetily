@@ -37,12 +37,14 @@ pub(crate) use perf_trace;
 // Declare audio module
 pub mod analytics;
 pub mod api;
+pub mod assistant;
 pub mod audio;
 pub mod calendar;
 pub mod config;
 pub mod console_utils;
 pub mod database;
 pub mod export;
+pub mod live_transcript;
 pub mod local_api;
 pub mod meeting_detector;
 pub mod notifications;
@@ -736,6 +738,10 @@ pub fn run() {
             vocabulary::get_vocabulary_settings,
             local_api::get_local_api_settings,
             local_api::set_local_api_settings,
+            assistant::start_assistant,
+            assistant::stop_assistant,
+            assistant::assistant_ask,
+            assistant::get_assistant_state,
             audio::retranscription_schedule::get_retranscription_schedule,
             audio::retranscription_schedule::set_retranscription_schedule,
             vocabulary::set_vocabulary_settings,

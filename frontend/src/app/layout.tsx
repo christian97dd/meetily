@@ -9,6 +9,7 @@ import AnalyticsProvider from '@/components/AnalyticsProvider'
 import { Toaster, toast } from 'sonner'
 import "sonner/dist/styles.css"
 import { useState, useEffect, useCallback } from 'react'
+import { usePathname } from 'next/navigation'
 import { listen, UnlistenFn } from '@tauri-apps/api/event'
 import { invoke } from '@tauri-apps/api/core'
 import { TooltipProvider } from '@/components/ui/tooltip'
@@ -71,7 +72,35 @@ function ConditionalImportDialog({
 
 // export { metadata } from './metadata'
 
+/** Applies the saved theme before first paint so dark mode doesn't flash white */
+const THEME_BOOTSTRAP = `try{var t=localStorage.getItem('${THEME_STORAGE_KEY}');var d=t==='dark'||((!t||t==='system')&&matchMedia('(prefers-color-scheme: dark)').matches);document.documentElement.classList.toggle('dark',d);document.documentElement.style.colorScheme=d?'dark':'light'}catch(e){}`
+
 export default function RootLayout({
+  children,
+}: {
+  children: React.ReactNode
+}) {
+  // The assistant window must not run the main app's providers: they listen to tray, recording and
+  // meeting events, and would act a second time.
+  return usePathname() === '/assistant'
+    ? <AssistantWindowLayout>{children}</AssistantWindowLayout>
+    : <MainLayout>{children}</MainLayout>
+}
+
+function AssistantWindowLayout({ children }: { children: React.ReactNode }) {
+  return (
+    <html lang="en" suppressHydrationWarning>
+      <head>
+        <script dangerouslySetInnerHTML={{ __html: THEME_BOOTSTRAP }} />
+      </head>
+      <body className={`${sourceSans3.variable} font-sans antialiased`}>
+        <ThemeProvider>{children}</ThemeProvider>
+      </body>
+    </html>
+  )
+}
+
+function MainLayout({
   children,
 }: {
   children: React.ReactNode
@@ -241,12 +270,7 @@ export default function RootLayout({
   return (
     <html lang="en" suppressHydrationWarning>
       <head>
-        {/* Applies the saved theme before first paint so dark mode doesn't flash white */}
-        <script
-          dangerouslySetInnerHTML={{
-            __html: `try{var t=localStorage.getItem('${THEME_STORAGE_KEY}');var d=t==='dark'||((!t||t==='system')&&matchMedia('(prefers-color-scheme: dark)').matches);document.documentElement.classList.toggle('dark',d);document.documentElement.style.colorScheme=d?'dark':'light'}catch(e){}`,
-          }}
-        />
+        <script dangerouslySetInnerHTML={{ __html: THEME_BOOTSTRAP }} />
       </head>
       <body className={`${sourceSans3.variable} font-sans antialiased`}>
         <ThemeProvider>

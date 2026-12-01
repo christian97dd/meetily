@@ -39,7 +39,8 @@
                     "identifier": "main",
                     "description": "Main window capability with file system and media access",
                     "windows": [
-                        "main"
+                        "main",
+                        "assistant"
                     ],
                     "permissions": [
                         "fs:default",
