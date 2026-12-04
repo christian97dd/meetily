@@ -250,6 +250,55 @@ pub fn session_tools<R: Runtime>(app: &AppHandle<R>) -> SessionTools {
     SessionTools { vault: find_vault(), catalog: load_catalog(app) }
 }
 
+/// Runs Claude Code once in print mode (`-p --output-format json` among `args`) and returns its reply.
+pub async fn run_print(claude: &Path, workdir: &Path, args: &[String], prompt: &str, timeout: Duration) -> Result<String, String> {
+    let mut child = command(claude, workdir)
+        .args(args)
+        .spawn()
+        .map_err(|e| format!("Could not start Claude Code: {}", e))?;
+    let mut stdin = child.stdin.take().ok_or("Claude Code has no input")?;
+    stdin.write_all(prompt.as_bytes()).await.map_err(|e| e.to_string())?;
+    drop(stdin);
+    let mut stdout = child.stdout.take().ok_or("Claude Code has no output")?;
+    let mut output = String::new();
+    tokio::time::timeout(timeout, tokio::io::AsyncReadExt::read_to_string(&mut stdout, &mut output))
+        .await
+        .map_err(|_| "Claude Code took too long to answer".to_string())?
+        .map_err(|e| e.to_string())?;
+    let _ = child.wait().await;
+    reply_from_print_output(&output)
+}
+
+/// The text of Claude Code's `--output-format json` result, or its error.
+fn reply_from_print_output(output: &str) -> Result<String, String> {
+    let result: Value =
+        serde_json::from_str(output.trim()).map_err(|_| format!("Unexpected reply from Claude Code: {}", output.trim()))?;
+    let reply = result["result"].as_str().unwrap_or_default().to_string();
+    if result["is_error"].as_bool().unwrap_or(false) {
+        return Err(if reply.is_empty() { "Claude Code failed".into() } else { reply });
+    }
+    Ok(reply)
+}
+
+/// A plain completion without tools, for text work such as summaries.
+pub async fn complete(workdir: &Path, model: &str, system_prompt: &str, prompt: &str) -> Result<String, String> {
+    let claude = find_claude()
+        .ok_or("Claude Code was not found. Install it and sign in by running `claude` once in a terminal.")?;
+    std::fs::create_dir_all(workdir).map_err(|e| format!("Could not prepare the assistant folder: {}", e))?;
+    let settings_path = workdir.join("complete-settings.json");
+    std::fs::write(&settings_path, serde_json::json!({ "disableAllHooks": true }).to_string())
+        .map_err(|e| format!("Could not write the Claude settings: {}", e))?;
+    let args: Vec<String> = [
+        "-p", "--output-format", "json", "--model", model, "--effort", "medium", "--system-prompt", system_prompt,
+        "--tools", "", "--permission-mode", "dontAsk", "--no-session-persistence", "--strict-mcp-config", "--settings",
+    ]
+    .iter()
+    .map(|a| a.to_string())
+    .chain(std::iter::once(settings_path.to_string_lossy().into_owned()))
+    .collect();
+    run_print(&claude, workdir, &args, prompt, Duration::from_secs(15 * 60)).await
+}
+
 // ---------- Catalog ----------
 
 pub fn load_catalog<R: Runtime>(app: &AppHandle<R>) -> ToolCatalog {
@@ -456,6 +505,13 @@ mod tests {
         assert_eq!(value_of("--add-dir").as_deref(), Some("/vault"));
         assert_eq!(settings["disableAllHooks"], true);
         assert_eq!(settings["permissions"]["deny"][0], tool("Wiki", "get_person"));
+    }
+
+    #[test]
+    fn print_mode_output_gives_the_reply_or_the_error() {
+        assert_eq!(reply_from_print_output(r#"{"type":"result","is_error":false,"result":"Resumen"}"#), Ok("Resumen".into()));
+        assert_eq!(reply_from_print_output(r#"{"is_error":true,"result":"Not logged in"}"#), Err("Not logged in".into()));
+        assert!(reply_from_print_output("Error: something").is_err());
     }
 
     #[test]

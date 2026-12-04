@@ -9,7 +9,6 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Manager, Runtime};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use crate::database::repositories::insight::{Insight, InsightsRepository, NewInsight, NOTE_KINDS};
 use crate::database::repositories::meeting::MeetingsRepository;
@@ -120,28 +119,12 @@ async fn ask_claude<R: Runtime>(app: &AppHandle<R>, prompt: &str) -> Result<Stri
     let claude = crate::claude_cli::find_claude().ok_or("Claude Code is not installed")?;
     let workdir = crate::claude_cli::workdir(app)?;
     let tool_args = crate::claude_cli::session_tools(app).prepare(&workdir, "notes")?;
-    let mut child = crate::claude_cli::command(&claude, &workdir)
-        .args(["-p", "--output-format", "json", "--model", MODEL, "--effort", EFFORT, "--system-prompt", SYSTEM_PROMPT])
-        .args(tool_args)
-        .spawn()
-        .map_err(|e| format!("Could not start Claude Code: {}", e))?;
-    let mut stdin = child.stdin.take().ok_or("Claude Code has no input")?;
-    stdin.write_all(prompt.as_bytes()).await.map_err(|e| e.to_string())?;
-    drop(stdin);
-    let mut stdout = child.stdout.take().ok_or("Claude Code has no output")?;
-    let mut output = String::new();
-    tokio::time::timeout(TIMEOUT, stdout.read_to_string(&mut output))
-        .await
-        .map_err(|_| "Claude Code took too long to write the notes".to_string())?
-        .map_err(|e| e.to_string())?;
-    let _ = child.wait().await;
-    let result: serde_json::Value =
-        serde_json::from_str(output.trim()).map_err(|_| format!("Unexpected reply from Claude Code: {}", output.trim()))?;
-    let reply = result["result"].as_str().unwrap_or_default().to_string();
-    if result["is_error"].as_bool().unwrap_or(false) {
-        return Err(if reply.is_empty() { "Claude Code failed".into() } else { reply });
-    }
-    Ok(reply)
+    let args: Vec<String> = ["-p", "--output-format", "json", "--model", MODEL, "--effort", EFFORT, "--system-prompt", SYSTEM_PROMPT]
+        .iter()
+        .map(|a| a.to_string())
+        .chain(tool_args)
+        .collect();
+    crate::claude_cli::run_print(&claude, &workdir, &args, prompt, TIMEOUT).await
 }
 
 /// Writes the meeting's notes, replacing earlier ones; the assistant's answers stay.

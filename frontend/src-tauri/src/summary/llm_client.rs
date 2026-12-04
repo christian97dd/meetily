@@ -220,6 +220,8 @@ pub enum LLMProvider {
     OpenRouter,
     BuiltInAI,
     CustomOpenAI,
+    /// The user's own Claude Code, headless: uses their subscription, no API key.
+    ClaudeCode,
 }
 
 impl LLMProvider {
@@ -233,6 +235,7 @@ impl LLMProvider {
             "openrouter" => Ok(Self::OpenRouter),
             "builtin-ai" | "local-llama" | "localllama" => Ok(Self::BuiltInAI),
             "custom-openai" => Ok(Self::CustomOpenAI),
+            "claude-code" => Ok(Self::ClaudeCode),
             _ => Err(format!("Unsupported LLM provider: {}", s)),
         }
     }
@@ -276,6 +279,22 @@ pub(crate) async fn generate_summary(
         if token.is_cancelled() {
             return Err("Summary generation was cancelled".to_string());
         }
+    }
+
+    if provider == &LLMProvider::ClaudeCode {
+        let workdir = app_data_dir
+            .ok_or_else(|| "app_data_dir is required for the Claude Code provider".to_string())?
+            .join("assistant");
+        let completion = crate::claude_cli::complete(&workdir, model_name, system_prompt, user_prompt);
+        // Dropping the completion kills Claude Code
+        let content = match cancellation_token {
+            Some(token) => tokio::select! {
+                result = completion => result?,
+                _ = token.cancelled() => return Err("Summary generation was cancelled".to_string()),
+            },
+            None => completion.await?,
+        };
+        return Ok(LlmCompletion { content, reasoning_stripped: false });
     }
 
     // Handle BuiltInAI provider separately (uses local sidecar, no HTTP API)
@@ -344,9 +363,9 @@ pub(crate) async fn generate_summary(
             );
             ("https://api.anthropic.com/v1/messages".to_string(), header_map)
         }
-        LLMProvider::BuiltInAI => {
-            // This case is handled earlier with early returns
-            unreachable!("BuiltInAI is handled before this match statement")
+        LLMProvider::BuiltInAI | LLMProvider::ClaudeCode => {
+            // These cases are handled earlier with early returns
+            unreachable!("BuiltInAI and ClaudeCode are handled before this match statement")
         }
     };
 
@@ -922,6 +941,7 @@ fn provider_name(provider: &LLMProvider) -> &str {
         LLMProvider::BuiltInAI => "Built-in AI",
         LLMProvider::OpenRouter => "OpenRouter",
         LLMProvider::CustomOpenAI => "Custom OpenAI",
+        LLMProvider::ClaudeCode => "Claude Code",
     }
 }
 
