@@ -207,10 +207,15 @@ export function MeetingNotesBlock({
   insights,
   generating,
   onRegenerate,
+  height,
+  blockRef,
 }: {
   insights: MeetingInsight[];
   generating: boolean;
   onRegenerate: () => void;
+  /** Height chosen by dragging; without it the block takes up to 45% of the panel */
+  height?: number | null;
+  blockRef?: React.Ref<HTMLElement>;
 }) {
   const notes = useMemo(() => insights.filter(i => i.kind !== 'answer'), [insights]);
   const answers = insights.length - notes.length;
@@ -225,7 +230,12 @@ export function MeetingNotesBlock({
     );
   }
   return (
-    <section aria-label="Meeting notes" className="flex max-h-[45%] flex-shrink-0 flex-col gap-2 overflow-y-auto border-b border-border px-4 py-3">
+    <section
+      ref={blockRef}
+      aria-label="Meeting notes"
+      style={height ? { height } : undefined}
+      className={`flex flex-shrink-0 flex-col gap-2 overflow-y-auto px-4 py-3 ${height ? '' : 'max-h-[45%]'}`}
+    >
       <div className="flex items-center justify-between gap-2">
         <h3 className="text-sm font-semibold">Meeting notes</h3>
         <div className="flex items-center gap-3 text-xs text-muted-foreground">

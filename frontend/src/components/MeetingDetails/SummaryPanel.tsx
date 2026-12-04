@@ -4,6 +4,7 @@ import { MeetingSummary, Summary, Transcript } from '@/types';
 import { BlockNoteSummaryView, BlockNoteSummaryViewRef } from '@/components/AISummary/BlockNoteSummaryView';
 import { EmptyStateSummary } from '@/components/EmptyStateSummary';
 import { MeetingNotesBlock, useMeetingInsights } from './MeetingInsights';
+import { ResizableDivider, useResizableHeight } from './ResizableDivider';
 import { ModelConfig } from '@/components/ModelSettingsModal';
 import { SummaryGeneratorButtonGroup } from './SummaryGeneratorButtonGroup';
 import { SummaryUpdaterButtonGroup } from './SummaryUpdaterButtonGroup';
@@ -212,6 +213,17 @@ export function SummaryPanel({
   };
 
   const { insights, generating: notesGenerating, regenerate: regenerateNotes } = useMeetingInsights(meeting.id);
+  const panelRef = useRef<HTMLDivElement>(null);
+  const notesRef = useRef<HTMLElement>(null);
+  const { height: notesHeight, handleProps: notesHandleProps } = useResizableHeight({
+    storageKey: 'meetingNotesHeight',
+    min: 80,
+    reserve: 160,
+    containerRef: panelRef,
+    blockRef: notesRef,
+  });
+  // The empty state is a single line: nothing to resize
+  const showNotesDivider = insights.length > 0 || notesGenerating;
   const isSummaryLoading = summaryStatus === 'processing' || summaryStatus === 'summarizing' || summaryStatus === 'regenerating';
   const hasSummary = hasVisibleSummaryContent(aiSummary);
 
@@ -244,7 +256,7 @@ export function SummaryPanel({
   );
 
   return (
-    <div className="flex-1 min-w-0 flex flex-col bg-background overflow-hidden h-full w-full @container">
+    <div ref={panelRef} className="flex-1 min-w-0 flex flex-col bg-background overflow-hidden h-full w-full @container">
       {/* Top-level actions — always visible, same pattern as TranscriptPanel */}
       <div className="p-4 border-b border-border">
         <div className="flex items-center justify-center w-full min-w-0 gap-2 flex-wrap">
@@ -281,7 +293,16 @@ export function SummaryPanel({
         </div>
       </div>
 
-      <MeetingNotesBlock insights={insights} generating={notesGenerating} onRegenerate={regenerateNotes} />
+      <MeetingNotesBlock
+        insights={insights}
+        generating={notesGenerating}
+        onRegenerate={regenerateNotes}
+        height={showNotesDivider ? notesHeight : null}
+        blockRef={notesRef}
+      />
+      {showNotesDivider ? (
+        <ResizableDivider label="Resize meeting notes" handleProps={notesHandleProps} />
+      ) : null}
 
       {isSummaryLoading ? (
         <div className="flex items-center justify-center flex-1">
