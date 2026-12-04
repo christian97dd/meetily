@@ -40,6 +40,7 @@ pub mod api;
 pub mod assistant;
 pub mod audio;
 pub mod calendar;
+pub mod claude_cli;
 pub mod config;
 pub mod console_utils;
 pub mod database;
@@ -742,6 +743,9 @@ pub fn run() {
             assistant::stop_assistant,
             assistant::assistant_ask,
             assistant::get_assistant_state,
+            claude_cli::get_assistant_tools,
+            claude_cli::discover_assistant_tools,
+            claude_cli::set_assistant_tools,
             audio::retranscription_schedule::get_retranscription_schedule,
             audio::retranscription_schedule::set_retranscription_schedule,
             vocabulary::set_vocabulary_settings,
