@@ -139,6 +139,8 @@ pub async fn start_retranscription<R: Runtime>(
 
     match &result {
         Ok(res) => {
+            // The final transcript is better than the live one: write the notes again from it
+            crate::meeting_notes::generate_in_background(&app, res.meeting_id.clone());
             let _ = app.emit(
                 "retranscription-complete",
                 serde_json::json!({

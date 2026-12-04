@@ -48,6 +48,7 @@ pub mod export;
 pub mod live_transcript;
 pub mod local_api;
 pub mod meeting_detector;
+pub mod meeting_notes;
 pub mod notifications;
 pub mod ollama;
 pub mod onboarding;
@@ -746,6 +747,10 @@ pub fn run() {
             claude_cli::get_assistant_tools,
             claude_cli::discover_assistant_tools,
             claude_cli::set_assistant_tools,
+            meeting_notes::get_meeting_insights,
+            meeting_notes::regenerate_meeting_notes,
+            meeting_notes::update_meeting_insight,
+            meeting_notes::delete_meeting_insight,
             audio::retranscription_schedule::get_retranscription_schedule,
             audio::retranscription_schedule::set_retranscription_schedule,
             vocabulary::set_vocabulary_settings,

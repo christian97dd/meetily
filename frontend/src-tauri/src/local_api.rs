@@ -25,6 +25,7 @@ use tauri_plugin_store::StoreExt;
 
 use crate::database::models::Transcript;
 use crate::database::repositories::{
+    insight::{Insight, InsightsRepository},
     meeting::MeetingsRepository, setting::SettingsRepository, speaker::SpeakersRepository,
     transcript::TranscriptsRepository,
 };
@@ -226,7 +227,7 @@ fn format_time(seconds: Option<f64>, fallback: &str) -> String {
     }
 }
 
-fn transcript_lines(transcripts: &[Transcript], names: &HashMap<String, String>) -> Vec<String> {
+pub(crate) fn transcript_lines(transcripts: &[Transcript], names: &HashMap<String, String>) -> Vec<String> {
     transcripts
         .iter()
         .map(|t| {
@@ -249,11 +250,39 @@ fn transcript_document(meeting_id: &str, title: &str, date: &str, lines: &[Strin
     }
 }
 
+/// What was noted about the meeting, appended to its transcript so a client reads everything at once.
+fn insights_section(insights: &[Insight], format: &str) -> String {
+    if insights.is_empty() {
+        return String::new();
+    }
+    let label = |kind: &str| match kind {
+        "decision" => "Decision",
+        "action" => "Action item",
+        "term" => "Term",
+        _ => "Assistant",
+    };
+    let lines: Vec<String> = insights
+        .iter()
+        .map(|i| {
+            let time = format_time(i.audio_time, "[--:--]");
+            let owner = i.owner.as_deref().map(|o| format!(" ({})", o)).unwrap_or_default();
+            let source = i.source.as_deref().map(|s| format!(" [{}]", s)).unwrap_or_default();
+            format!("- {} {}: {}{}{}", time, label(&i.kind), i.text, owner, source)
+        })
+        .collect();
+    if format == "txt" {
+        format!("\nNotes\n{}\n", lines.join("\n"))
+    } else {
+        format!("\n\n## Notes\n\n{}", lines.join("\n"))
+    }
+}
+
 struct MeetingContent {
     title: String,
     created_at: String,
     transcripts: Vec<Transcript>,
     names: HashMap<String, String>,
+    insights: Vec<Insight>,
 }
 
 async fn load_meeting(state: &ApiState, id: &str) -> Result<MeetingContent, ApiError> {
@@ -267,7 +296,8 @@ async fn load_meeting(state: &ApiState, id: &str) -> Result<MeetingContent, ApiE
         .await
         .map_err(internal)?;
     let names = SpeakersRepository::get_names(pool, id).await.map_err(internal)?;
-    Ok(MeetingContent { title: meeting.title, created_at: meeting.created_at.0.to_rfc3339(), transcripts, names })
+    let insights = InsightsRepository::list(pool, id).await.map_err(internal)?;
+    Ok(MeetingContent { title: meeting.title, created_at: meeting.created_at.0.to_rfc3339(), transcripts, names, insights })
 }
 
 fn summary_markdown(data: &Option<Value>) -> Option<String> {
@@ -380,11 +410,17 @@ async fn get_transcript(State(state): State<ApiState>, Path(id): Path<String>, Q
                     "text": t.transcript,
                 }))
                 .collect();
-            Ok(Json(json!({ "id": id, "title": meeting.title, "segments": segments })).into_response())
+            let notes: Vec<Value> = meeting
+                .insights
+                .iter()
+                .map(|i| json!({ "kind": i.kind, "text": i.text, "owner": i.owner, "at": i.audio_time, "source": i.source }))
+                .collect();
+            Ok(Json(json!({ "id": id, "title": meeting.title, "segments": segments, "notes": notes })).into_response())
         }
         format @ ("md" | "txt") => {
             let lines = transcript_lines(&meeting.transcripts, &meeting.names);
-            Ok(transcript_document(&id, &meeting.title, &meeting.created_at, &lines, format).into_response())
+            let document = transcript_document(&id, &meeting.title, &meeting.created_at, &lines, format);
+            Ok(format!("{}{}", document, insights_section(&meeting.insights, format)).into_response())
         }
         other => Err(ApiError(StatusCode::BAD_REQUEST, format!("Unknown format: {}", other))),
     }
@@ -496,6 +532,7 @@ async fn export(State(state): State<ApiState>, Path(id): Path<String>, Json(body
     let meeting = load_meeting(&state, &id).await?;
     let lines = transcript_lines(&meeting.transcripts, &meeting.names);
     let document = transcript_document(&id, &meeting.title, &meeting.created_at, &lines, &body.format);
+    let document = format!("{}{}", document, insights_section(&meeting.insights, &body.format));
     std::fs::write(&path, document).map_err(internal)?;
     Ok(Json(json!({ "id": id, "path": path })))
 }
@@ -804,6 +841,34 @@ mod tests {
             transcript_document("m-1", "Daily", "2026-10-09", &lines, "md"),
             "# Transcript of the Meeting: m-1 - Daily\n\n## Date: 2026-10-09\n\n[00:01] You: hola  \n[00:05] Ana: chau  "
         );
+    }
+
+    fn insight(kind: &str, text: &str, at: Option<f64>, owner: Option<&str>, source: Option<&str>) -> Insight {
+        Insight {
+            id: "i".into(),
+            meeting_id: "m-1".into(),
+            kind: kind.into(),
+            text: text.into(),
+            owner: owner.map(String::from),
+            audio_time: at,
+            source: source.map(String::from),
+            created_at: String::new(),
+        }
+    }
+
+    #[test]
+    fn notes_follow_the_transcript_in_both_formats() {
+        let insights = vec![
+            insight("decision", "Release el jueves", Some(1600.0), None, None),
+            insight("action", "Revisar el ticket", Some(1795.0), Some("You"), None),
+            insight("answer", "Mañana 27 °C", None, None, Some("Web")),
+        ];
+        assert_eq!(
+            insights_section(&insights, "md"),
+            "\n\n## Notes\n\n- [26:40] Decision: Release el jueves\n- [29:55] Action item: Revisar el ticket (You)\n- [--:--] Assistant: Mañana 27 °C [Web]"
+        );
+        assert!(insights_section(&insights, "txt").starts_with("\nNotes\n- [26:40] Decision"));
+        assert_eq!(insights_section(&[], "md"), "");
     }
 
     #[test]
