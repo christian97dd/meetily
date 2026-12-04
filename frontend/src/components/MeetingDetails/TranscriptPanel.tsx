@@ -12,6 +12,7 @@ import { SpeakerNameSuggestions, SpeakerSuggestionsDialog } from './SpeakerSugge
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import type { TranscriptFormat } from '@/lib/transcript-document';
+import { InsightMarker, insightsBySegment, MeetingNotesBlock, useMeetingInsights } from './MeetingInsights';
 
 interface TranscriptPanelProps {
   transcripts: Transcript[];
@@ -76,6 +77,19 @@ export function TranscriptPanel({
 
   const [speakerNames, setSpeakerNames] = useState<SpeakerNames>({});
   const [renamingSpeaker, setRenamingSpeaker] = useState<string | null>(null);
+
+  const { insights, generating, regenerate, edit, remove } = useMeetingInsights(isRecording ? undefined : meetingId);
+  const placedInsights = useMemo(
+    () => insightsBySegment(insights, convertedSegments, Boolean(hasMore)),
+    [insights, convertedSegments, hasMore],
+  );
+  const renderAfterSegment = useCallback(
+    (segmentId: string) =>
+      placedInsights.get(segmentId)?.map(insight => (
+        <InsightMarker key={insight.id} insight={insight} onEdit={edit} onDelete={remove} />
+      )),
+    [placedInsights, edit, remove],
+  );
 
   useEffect(() => {
     if (!meetingId) return;
@@ -187,6 +201,10 @@ export function TranscriptPanel({
         </div>
       )}
 
+      {meetingId && !isRecording && (
+        <MeetingNotesBlock insights={insights} generating={generating} onRegenerate={regenerate} />
+      )}
+
       {/* Transcript content - use virtualized view for better performance */}
       <div className="flex-1 overflow-hidden pb-4">
         <VirtualizedTranscriptView
@@ -205,6 +223,7 @@ export function TranscriptPanel({
           onLoadMore={onLoadMore}
           speakerNames={speakerNames}
           onRenameSpeaker={meetingId && !isRecording ? setRenamingSpeaker : undefined}
+          renderAfterSegment={meetingId && !isRecording ? renderAfterSegment : undefined}
         />
       </div>
 

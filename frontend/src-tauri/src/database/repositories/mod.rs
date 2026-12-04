@@ -1,3 +1,4 @@
+pub mod insight;
 pub mod meeting;
 pub mod setting;
 pub mod speaker;

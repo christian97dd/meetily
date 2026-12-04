@@ -1036,6 +1036,8 @@ pub async fn api_save_transcript<R: Runtime>(
                 state.db_manager.pool().clone(),
                 meeting_id.clone(),
             );
+            crate::assistant::attach_answers_to_meeting(state.db_manager.pool(), &meeting_id).await;
+            crate::meeting_notes::generate_in_background(&_app, meeting_id.clone());
             Ok(serde_json::json!({
                 "status": "success",
                 "message": "Transcript saved successfully",

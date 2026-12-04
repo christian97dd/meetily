@@ -12,6 +12,7 @@ interface AssistantMessage {
   kind: MessageKind
   text: string
   time: string
+  source: string | null
 }
 
 interface AssistantState {
@@ -82,6 +83,10 @@ export default function AssistantPage() {
         )}
       </header>
 
+      <p className="border-b border-border px-3 py-1.5 text-xs text-muted-foreground">
+        Answers are saved to this meeting. Notes are written when it ends.
+      </p>
+
       <main className="flex-1 space-y-3 overflow-y-auto px-3 py-3 text-sm">
         {state.messages.map((message, index) => (
           <Message key={index} message={message} />
@@ -130,7 +135,14 @@ function Message({ message }: { message: AssistantMessage }) {
   return (
     <div className={`rounded-lg px-3 py-2 ${styles[message.kind]}`}>
       <p className="whitespace-pre-wrap break-words">{message.text}</p>
-      <p className="mt-1 text-right text-[10px] text-muted-foreground">{message.time}</p>
+      <div className="mt-1 flex items-center justify-between gap-2">
+        {message.source ? (
+          <span className="truncate rounded-full border border-input px-2 py-0.5 text-[10px] text-muted-foreground">{message.source}</span>
+        ) : (
+          <span />
+        )}
+        <span className="flex-shrink-0 text-[10px] text-muted-foreground">{message.time}</span>
+      </div>
     </div>
   )
 }

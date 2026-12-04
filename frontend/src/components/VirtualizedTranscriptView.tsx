@@ -40,6 +40,8 @@ export interface VirtualizedTranscriptViewProps {
     speakerNames?: SpeakerNames;
     /** When set, speaker labels become clickable to rename that speaker */
     onRenameSpeaker?: (speakerKey: string) => void;
+    /** Extra content shown right after a segment, such as notes taken at that minute */
+    renderAfterSegment?: (segmentId: string) => React.ReactNode;
 }
 
 // Threshold for enabling virtualization (below this, use simple rendering)
@@ -152,6 +154,7 @@ export const VirtualizedTranscriptView: React.FC<VirtualizedTranscriptViewProps>
     onLoadMore,
     speakerNames,
     onRenameSpeaker,
+    renderAfterSegment,
 }) => {
     // Create scroll ref first - shared between virtualizer and auto-scroll hook
     const scrollRef = useRef<HTMLDivElement>(null);
@@ -328,6 +331,7 @@ export const VirtualizedTranscriptView: React.FC<VirtualizedTranscriptViewProps>
                                         isStreaming={isStreaming}
                                         showConfidence={showConfidence}
                                     />
+                                    {renderAfterSegment?.(segment.id)}
                                 </div>
                             );
                         })}
@@ -387,6 +391,7 @@ export const VirtualizedTranscriptView: React.FC<VirtualizedTranscriptViewProps>
                                         isStreaming={isStreaming}
                                         showConfidence={showConfidence}
                                     />
+                                    {renderAfterSegment?.(segment.id)}
                                 </motion.div>
                             );
                         })}
