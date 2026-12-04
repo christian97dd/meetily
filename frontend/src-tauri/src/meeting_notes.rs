@@ -100,6 +100,36 @@ fn parse_notes(reply: &str) -> Result<Vec<NewInsight>, String> {
         .collect())
 }
 
+/// The user's summary context plus the meeting's notes, so the summary's decisions and action items
+/// match them instead of being worked out again.
+pub fn with_notes_context(custom_prompt: &str, insights: &[Insight]) -> String {
+    let notes: Vec<String> = insights
+        .iter()
+        .filter(|i| NOTE_KINDS.contains(&i.kind.as_str()))
+        .map(|i| {
+            let label = match i.kind.as_str() {
+                "decision" => "Decision",
+                "action" => "Action item",
+                _ => "Term",
+            };
+            let owner = i.owner.as_deref().map(|o| format!(" (owner: {})", o)).unwrap_or_default();
+            format!("- {}: {}{}", label, i.text, owner)
+        })
+        .collect();
+    if notes.is_empty() {
+        return custom_prompt.to_string();
+    }
+    let context = format!(
+        "Notes already taken from this meeting. Use them for the decisions and action items so the summary agrees with them:\n{}",
+        notes.join("\n")
+    );
+    if custom_prompt.trim().is_empty() {
+        context
+    } else {
+        format!("{}\n\n{}", custom_prompt.trim(), context)
+    }
+}
+
 fn mark_running(meeting_id: &str, running: bool) -> bool {
     let Ok(mut guard) = RUNNING.lock() else { return false };
     let set = guard.get_or_insert_with(HashSet::new);
@@ -194,20 +224,32 @@ pub async fn regenerate_meeting_notes<R: Runtime>(app: AppHandle<R>, meeting_id:
 }
 
 #[tauri::command]
-pub async fn update_meeting_insight<R: Runtime>(app: AppHandle<R>, id: String, text: String) -> Result<(), String> {
+pub async fn update_meeting_insight<R: Runtime>(
+    app: AppHandle<R>,
+    meeting_id: String,
+    id: String,
+    text: String,
+) -> Result<(), String> {
     if text.trim().is_empty() {
         return Err("A note can't be empty".into());
     }
     let pool = app.state::<AppState>().db_manager.pool().clone();
     InsightsRepository::update_text(&pool, &id, &text).await.map_err(|e| e.to_string())?;
+    notify_changed(&app, &meeting_id);
     Ok(())
 }
 
 #[tauri::command]
-pub async fn delete_meeting_insight<R: Runtime>(app: AppHandle<R>, id: String) -> Result<(), String> {
+pub async fn delete_meeting_insight<R: Runtime>(app: AppHandle<R>, meeting_id: String, id: String) -> Result<(), String> {
     let pool = app.state::<AppState>().db_manager.pool().clone();
     InsightsRepository::delete(&pool, &id).await.map_err(|e| e.to_string())?;
+    notify_changed(&app, &meeting_id);
     Ok(())
+}
+
+/// The notes are shown in more than one place: tells them all to reload.
+fn notify_changed<R: Runtime>(app: &AppHandle<R>, meeting_id: &str) {
+    let _ = app.emit(STATUS_EVENT, NotesStatus { meeting_id: meeting_id.to_string(), status: "done", error: None });
 }
 
 #[cfg(test)]
@@ -244,6 +286,33 @@ mod tests {
     fn an_empty_meeting_has_no_notes_and_garbage_is_an_error() {
         assert!(parse_notes(r#"{"notes":[]}"#).unwrap().is_empty());
         assert!(parse_notes("No pude leer la transcripción.").is_err());
+    }
+
+    fn insight(kind: &str, text: &str, owner: Option<&str>) -> Insight {
+        Insight {
+            id: "i".into(),
+            meeting_id: "m".into(),
+            kind: kind.into(),
+            text: text.into(),
+            owner: owner.map(String::from),
+            audio_time: None,
+            source: None,
+            created_at: String::new(),
+        }
+    }
+
+    #[test]
+    fn the_summary_gets_the_notes_but_not_the_assistant_answers() {
+        let insights = [
+            insight("decision", "Release el jueves", None),
+            insight("action", "Revisar el ticket", Some("You")),
+            insight("answer", "Mañana 27 °C", None),
+        ];
+        let prompt = with_notes_context("Daily del equipo", &insights);
+        assert!(prompt.starts_with("Daily del equipo\n\nNotes already taken"));
+        assert!(prompt.contains("- Decision: Release el jueves\n- Action item: Revisar el ticket (owner: You)"));
+        assert!(!prompt.contains("27 °C"));
+        assert_eq!(with_notes_context("Solo contexto", &[insight("answer", "x", None)]), "Solo contexto");
     }
 
     #[test]

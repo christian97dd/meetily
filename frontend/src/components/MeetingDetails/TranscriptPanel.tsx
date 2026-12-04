@@ -12,7 +12,7 @@ import { SpeakerNameSuggestions, SpeakerSuggestionsDialog } from './SpeakerSugge
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import type { TranscriptFormat } from '@/lib/transcript-document';
-import { InsightMarker, insightsBySegment, MeetingNotesBlock, useMeetingInsights } from './MeetingInsights';
+import { InsightMarker, insightsBySegment, useMeetingInsights } from './MeetingInsights';
 
 interface TranscriptPanelProps {
   transcripts: Transcript[];
@@ -78,7 +78,7 @@ export function TranscriptPanel({
   const [speakerNames, setSpeakerNames] = useState<SpeakerNames>({});
   const [renamingSpeaker, setRenamingSpeaker] = useState<string | null>(null);
 
-  const { insights, generating, regenerate, edit, remove } = useMeetingInsights(isRecording ? undefined : meetingId);
+  const { insights, edit, remove } = useMeetingInsights(isRecording ? undefined : meetingId);
   const placedInsights = useMemo(
     () => insightsBySegment(insights, convertedSegments, Boolean(hasMore)),
     [insights, convertedSegments, hasMore],
@@ -199,10 +199,6 @@ export function TranscriptPanel({
             <div className="h-full bg-blue-600 transition-all" style={{ width: `${retranscribeProgress.percent}%` }} />
           </div>
         </div>
-      )}
-
-      {meetingId && !isRecording && (
-        <MeetingNotesBlock insights={insights} generating={generating} onRegenerate={regenerate} />
       )}
 
       {/* Transcript content - use virtualized view for better performance */}

@@ -111,14 +111,12 @@ export function useMeetingInsights(meetingId?: string) {
   }, [meetingId]);
 
   const edit = useCallback(async (id: string, text: string) => {
-    await invoke('update_meeting_insight', { id, text });
-    await refresh();
-  }, [refresh]);
+    await invoke('update_meeting_insight', { meetingId, id, text });
+  }, [meetingId]);
 
   const remove = useCallback(async (id: string) => {
-    await invoke('delete_meeting_insight', { id });
-    await refresh();
-  }, [refresh]);
+    await invoke('delete_meeting_insight', { meetingId, id });
+  }, [meetingId]);
 
   return { insights, generating, regenerate, edit, remove };
 }
@@ -227,7 +225,7 @@ export function MeetingNotesBlock({
     );
   }
   return (
-    <section aria-label="Meeting notes" className="flex max-h-56 flex-col gap-2 overflow-y-auto border-b border-border px-4 py-3">
+    <section aria-label="Meeting notes" className="flex max-h-[45%] flex-shrink-0 flex-col gap-2 overflow-y-auto border-b border-border px-4 py-3">
       <div className="flex items-center justify-between gap-2">
         <h3 className="text-sm font-semibold">Meeting notes</h3>
         <div className="flex items-center gap-3 text-xs text-muted-foreground">

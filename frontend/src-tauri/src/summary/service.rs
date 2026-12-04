@@ -360,7 +360,20 @@ impl SummaryService {
         };
 
         // Validate and setup api_key, Flexible for Ollama, BuiltInAI, and CustomOpenAI
-        let api_key = if provider == LLMProvider::Ollama || provider == LLMProvider::BuiltInAI || provider == LLMProvider::CustomOpenAI {
+        // The summary agrees with the meeting notes when it is written from them
+        let custom_prompt = match crate::database::repositories::insight::InsightsRepository::list(&pool, &meeting_id).await {
+            Ok(insights) => crate::meeting_notes::with_notes_context(&custom_prompt, &insights),
+            Err(e) => {
+                warn!("Could not read the meeting notes for the summary: {}", e);
+                custom_prompt
+            }
+        };
+
+        let api_key = if provider == LLMProvider::Ollama
+            || provider == LLMProvider::BuiltInAI
+            || provider == LLMProvider::CustomOpenAI
+            || provider == LLMProvider::ClaudeCode
+        {
             // These providers don't require API keys from the standard database column
             String::new()
         } else {

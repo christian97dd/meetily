@@ -3,6 +3,7 @@
 import { MeetingSummary, Summary, Transcript } from '@/types';
 import { BlockNoteSummaryView, BlockNoteSummaryViewRef } from '@/components/AISummary/BlockNoteSummaryView';
 import { EmptyStateSummary } from '@/components/EmptyStateSummary';
+import { MeetingNotesBlock, useMeetingInsights } from './MeetingInsights';
 import { ModelConfig } from '@/components/ModelSettingsModal';
 import { SummaryGeneratorButtonGroup } from './SummaryGeneratorButtonGroup';
 import { SummaryUpdaterButtonGroup } from './SummaryUpdaterButtonGroup';
@@ -210,6 +211,7 @@ export function SummaryPanel({
     void persistLatestLanguageSelection();
   };
 
+  const { insights, generating: notesGenerating, regenerate: regenerateNotes } = useMeetingInsights(meeting.id);
   const isSummaryLoading = summaryStatus === 'processing' || summaryStatus === 'summarizing' || summaryStatus === 'regenerating';
   const hasSummary = hasVisibleSummaryContent(aiSummary);
 
@@ -278,6 +280,8 @@ export function SummaryPanel({
           )}
         </div>
       </div>
+
+      <MeetingNotesBlock insights={insights} generating={notesGenerating} onRegenerate={regenerateNotes} />
 
       {isSummaryLoading ? (
         <div className="flex items-center justify-center flex-1">
