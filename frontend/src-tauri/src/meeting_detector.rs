@@ -6,8 +6,9 @@
 //! (rejoining the call, switching headphones) the recording resumes instead of being split.
 //!
 //! "Meeting app using the mic" is read from CoreAudio's per-process state (macOS 14.2+), so a call
-//! is detected no matter which tab or window it runs in. The detector only handles recordings it
-//! started itself or that the user started from its suggestion; manual recordings are never touched.
+//! is detected no matter which tab or window it runs in. The detector looks after recordings it
+//! started, those started from its suggestion and those started by hand once a meeting app holds the
+//! mic; a recording the user pauses or resumes by hand is left alone.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -105,7 +106,9 @@ enum Phase {
     PausedByDetector(Instant),
     /// The detector asked to stop; waits for the recording to end.
     Stopping,
-    /// A recording the user started or took over (resumed, paused); never touched by us.
+    /// A recording started by hand: looked after once a meeting app holds the mic.
+    Unwatched,
+    /// A recording the user took over (paused or resumed it by hand); never touched by us.
     ManualRecording,
     /// Recording ended while the meeting is still on: don't restart until the mic is released.
     WaitForMeetingEnd,
@@ -147,7 +150,7 @@ impl AutoRecordState {
         match phase {
             Phase::Idle => {
                 if is_recording {
-                    self.phase = Phase::ManualRecording;
+                    self.phase = Phase::Unwatched;
                 } else if busy_for >= START_AFTER {
                     self.phase = Phase::Starting(now);
                     return Some(DetectorAction::StartRecording);
@@ -196,6 +199,15 @@ impl AutoRecordState {
                     self.phase = Phase::Idle;
                 }
             }
+            Phase::Unwatched => {
+                if !is_recording {
+                    self.phase = after_recording;
+                } else if is_paused {
+                    self.phase = Phase::ManualRecording;
+                } else if busy_for >= START_AFTER {
+                    self.phase = Phase::AutoRecording;
+                }
+            }
             Phase::ManualRecording => {
                 if !is_recording {
                     self.phase = after_recording;
@@ -203,7 +215,7 @@ impl AutoRecordState {
             }
             Phase::WaitForMeetingEnd => {
                 if is_recording {
-                    self.phase = Phase::ManualRecording;
+                    self.phase = Phase::Unwatched;
                 } else if !meeting_mic_busy {
                     self.phase = Phase::Idle;
                 }
@@ -230,6 +242,21 @@ impl AutoRecordState {
 
     pub fn watching_meeting_end(&self) -> bool {
         matches!(self.phase, Phase::AutoRecording | Phase::PausedByDetector(_))
+    }
+
+    /// A recording started by hand, waiting for a meeting app to take the mic.
+    pub fn waiting_for_meeting(&self) -> bool {
+        self.phase == Phase::Unwatched
+    }
+}
+
+/// While a recording started by hand waits for a meeting, every audio process is walked as rarely as
+/// for a watched one; in between the last answer is kept (there are no processes to check yet).
+fn query_while_waiting_for_meeting(since_full_scan: Option<Duration>) -> Query {
+    if since_full_scan.map_or(true, |elapsed| elapsed >= RECORDING_QUERY_INTERVAL) {
+        Query::AllProcesses
+    } else {
+        Query::Skip
     }
 }
 
@@ -409,7 +436,13 @@ pub fn spawn<R: Runtime>(app: AppHandle<R>) {
             let is_recording = crate::audio::recording_commands::is_recording().await;
             let is_paused = is_recording && crate::audio::recording_commands::is_recording_paused().await;
 
-            match next_query(mode, is_recording, state.watching_meeting_end(), last_full_scan.map(|t| t.elapsed())) {
+            let since_full_scan = last_full_scan.map(|t| t.elapsed());
+            let query = if is_recording && state.waiting_for_meeting() {
+                query_while_waiting_for_meeting(since_full_scan)
+            } else {
+                next_query(mode, is_recording, state.watching_meeting_end(), since_full_scan)
+            };
+            match query {
                 Query::Skip => {}
                 Query::AllProcesses => {
                     last_full_scan = Some(Instant::now());
@@ -735,6 +768,67 @@ mod tests {
         c.at(50, false, false);
         c.at(60, true, false);
         assert_eq!(c.at(66, true, false), Some(DetectorAction::StartRecording));
+    }
+
+    #[test]
+    fn a_recording_started_by_hand_before_the_meeting_is_watched_once_the_meeting_holds_the_mic() {
+        let mut c = Clock::new();
+        c.at(0, false, true);
+        assert!(c.state.waiting_for_meeting());
+        c.at(10, true, true);
+        assert_eq!(c.at(14, true, true), None);
+        assert!(!c.state.watching_meeting_end());
+        c.at(16, true, true);
+        assert!(c.state.watching_meeting_end());
+        c.at(100, false, true);
+        assert_eq!(c.at(102, false, true), Some(DetectorAction::PauseRecording));
+    }
+
+    #[test]
+    fn a_recording_started_by_hand_during_the_meeting_is_watched() {
+        let mut c = Clock::new();
+        c.at(0, true, false);
+        c.at(3, true, true);
+        c.at(6, true, true);
+        assert!(c.state.watching_meeting_end());
+    }
+
+    #[test]
+    fn a_short_mic_use_does_not_make_a_recording_started_by_hand_watched() {
+        let mut c = Clock::new();
+        c.at(0, false, true);
+        c.at(10, true, true);
+        c.at(12, false, true);
+        assert_eq!(c.at(30, false, true), None);
+        assert!(!c.state.watching_meeting_end());
+        assert!(c.state.waiting_for_meeting());
+    }
+
+    #[test]
+    fn a_recording_started_by_hand_and_paused_by_hand_stays_the_users() {
+        let mut c = Clock::new();
+        c.at(0, false, true);
+        c.paused_at(5, false);
+        c.at(10, true, true);
+        c.at(30, true, true);
+        assert!(!c.state.watching_meeting_end());
+        assert!(!c.state.waiting_for_meeting());
+    }
+
+    #[test]
+    fn restarting_by_hand_after_stopping_mid_meeting_is_watched_again() {
+        let mut c = Clock::recording();
+        c.at(30, true, false);
+        c.at(40, true, true);
+        c.at(42, true, true);
+        assert!(c.state.watching_meeting_end());
+    }
+
+    #[test]
+    fn coreaudio_is_walked_rarely_while_a_recording_started_by_hand_waits_for_a_meeting() {
+        assert_eq!(query_while_waiting_for_meeting(None), Query::AllProcesses);
+        assert_eq!(query_while_waiting_for_meeting(Some(Duration::from_secs(4))), Query::Skip);
+        assert_eq!(query_while_waiting_for_meeting(Some(Duration::from_secs(10))), Query::AllProcesses);
     }
 
     #[test]
